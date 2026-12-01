@@ -2,6 +2,10 @@
 
 A private Flutter + Android application for locating your own Android phone via an authorized SMS command.
 
+## Internal System Architecture
+
+![Internal System Architecture](docs/system_architecture.jpg)
+
 ## How It Works
 
 1. Configure your **Authorized Phone Number** and **Secret SMS Command** in the app and toggle **Locator Active** on.
