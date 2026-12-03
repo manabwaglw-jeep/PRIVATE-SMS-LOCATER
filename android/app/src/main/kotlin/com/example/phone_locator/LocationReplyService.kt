@@ -17,6 +17,7 @@ import android.content.pm.ServiceInfo
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -293,6 +294,23 @@ class LocationReplyService : Service() {
         }
     }
 
+    private fun getBatteryPercentage(): Int? {
+        return try {
+            val bm = getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+            val level = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            if (level in 0..100) {
+                level
+            } else {
+                val batteryIntent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                val rawLevel = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+                val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+                if (rawLevel >= 0 && scale > 0) (rawLevel * 100) / scale else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun handleLocationObtained(location: Location) {
         if (isLocationResolved) return
         isLocationResolved = true
@@ -301,11 +319,18 @@ class LocationReplyService : Service() {
 
         val lat = String.format(Locale.US, "%.6f", location.latitude)
         val lon = String.format(Locale.US, "%.6f", location.longitude)
-        val accuracy = if (location.hasAccuracy()) " (~${location.accuracy.toInt()}m)" else ""
+        val metaParts = mutableListOf<String>()
+        if (location.hasAccuracy()) {
+            metaParts.add("~${location.accuracy.toInt()}m")
+        }
+        getBatteryPercentage()?.let { battery ->
+            metaParts.add("Battery $battery%")
+        }
+        val details = if (metaParts.isNotEmpty()) " (${metaParts.joinToString(", ")})" else ""
         val mapsUrl = "https://maps.google.com/?q=$lat,$lon"
 
-        pendingSummary = "($lat, $lon)$accuracy"
-        val replyMessage = "My Phone Location$accuracy: $mapsUrl"
+        pendingSummary = "($lat, $lon)$details"
+        val replyMessage = "My Phone Location$details: $mapsUrl"
         sendSmsAndWaitAck(recipientPhone!!, replyMessage)
     }
 
