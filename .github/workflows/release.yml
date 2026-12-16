@@ -34,15 +34,37 @@ jobs:
       - name: Run widget tests
         run: flutter test
 
-      - name: Build release APK
+      - name: Build split release APKs (smaller downloads for mobile)
+        run: flutter build apk --release --split-per-abi
+
+      - name: Build universal release APK
         run: flutter build apk --release
 
-      - name: Rename release APK
-        run: cp build/app/outputs/flutter-apk/app-release.apk phone-locator-${{ github.ref_name }}.apk
+      - name: Prepare release assets
+        run: |
+          mkdir -p release-assets
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk release-assets/phone-locator-arm64.apk
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk release-assets/phone-locator-armeabi-v7a.apk
+          cp build/app/outputs/flutter-apk/app-release.apk release-assets/phone-locator-universal.apk
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: phone-locator-${{ github.ref_name }}.apk
+          files: release-assets/*.apk
           generate_release_notes: true
+          body: |
+            ### Download for Android
+            > **Important:** Open the download link in **Google Chrome** (not inside WhatsApp/Messenger's built-in browser). When Chrome asks *"File might be harmful"*, tap **Download anyway**.
+
+            - **Recommended (most modern Android phones, smaller ~18 MB download):**  
+              [Download phone-locator-arm64.apk](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/phone-locator-arm64.apk)
+            - **All Android devices (universal APK):**  
+              [Download phone-locator-universal.apk](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/phone-locator-universal.apk)
+            - **Older 32-bit Android phones:**  
+              [Download phone-locator-armeabi-v7a.apk](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/phone-locator-armeabi-v7a.apk)
+
+            ### First-Time Setup (Android 13+)
+            1. Tap the downloaded `.apk` and allow **Install unknown apps** if asked (if Play Protect prompts, tap **More details -> Install anyway**).
+            2. If SMS permission is greyed out on Android 13+, go to **Settings -> Apps -> Phone Locator -> `⋮` (top-right) -> Allow restricted settings**.
+            3. Inside the app, tap **Grant All Permissions**, **Allow Unrestricted Battery**, save your trusted number + secret command, and switch **Locator Active** ON.

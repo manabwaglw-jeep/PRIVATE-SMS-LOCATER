@@ -2,6 +2,22 @@
 
 A private Flutter + Android application for locating your own Android phone via an authorized SMS command.
 
+## Download for Android
+
+> **Note:** Open download links in **Google Chrome** (avoid WhatsApp/Messenger in-app browsers, which often block `.apk` downloads). When Chrome prompts *"File might be harmful"*, tap **Download anyway**.
+
+- **Most Android phones (Recommended, smaller ~18 MB download):**  
+  [Download `phone-locator-arm64.apk`](https://github.com/manabwaglw-jeep/PRIVATE-SMS-LOCATER/releases/latest/download/phone-locator-arm64.apk)
+- **Universal APK (works on all Android CPUs):**  
+  [Download `phone-locator-universal.apk`](https://github.com/manabwaglw-jeep/PRIVATE-SMS-LOCATER/releases/latest/download/phone-locator-universal.apk)
+- **All releases:**  
+  https://github.com/manabwaglw-jeep/PRIVATE-SMS-LOCATER/releases/latest
+
+### Android 13+ Install Steps
+1. Open the downloaded `.apk` file and allow **Install unknown apps** if prompted (tap **More details → Install anyway** if Google Play Protect asks).
+2. If **SMS** permissions are greyed out on Android 13+, open **Settings → Apps → Phone Locator → `⋮` (top-right) → Allow restricted settings**, then return to the app.
+3. Tap **Grant All Permissions**, tap **Allow Unrestricted Battery**, enter your trusted sender phone number and secret command, tap **Save Settings**, and switch **Locator Active** ON.
+
 ## Internal System Architecture
 
 ![Internal System Architecture](docs/system_architecture.jpg)
