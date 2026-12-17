@@ -30,8 +30,8 @@ A private Flutter + Android application for locating your own Android phone via 
    - The sender matches the authorized phone number.
    - The message matches the secret command.
    - A 15-second cooldown prevents duplicate replies.
-3. `LocationReplyService` (a foreground `location` service) shows a transparent notification, acquires GPS/network coordinates, and replies with a Google Maps link:
-   `My Phone Location (~15m): https://maps.google.com/?q=<lat>,<lon>`
+3. `LocationReplyService` (`LocationReplyService.java`, a foreground `location` service) shows a transparent notification, acquires GPS/network coordinates + battery %, and replies with a Google Maps link:
+   `My Phone Location (~15m, Battery 62%): https://maps.google.com/?q=<lat>,<lon>`
 4. The service stops itself and releases its WakeLock immediately after sending to minimize battery usage.
 
 ## Key Android 13+ Requirements
