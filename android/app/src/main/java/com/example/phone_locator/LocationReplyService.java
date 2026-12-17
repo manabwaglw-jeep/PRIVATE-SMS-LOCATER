@@ -40,11 +40,12 @@ import java.util.Locale;
  * LocationReplyService — Android Foreground Service
  *
  * Triggered by SmsReceiver when an authorized SMS command arrives.
- * 1. Acquires a short partial WakeLock (35s max) so Doze mode does not interrupt GPS/SMS.
- * 2. Shows a transparent foreground notification (required by Android 13+).
- * 3. Requests GPS + Network location, preferring accurate GPS fixes (<= 35m) within 15s.
- * 4. Sends an SMS reply containing the Google Maps coordinates + battery % and waits for carrier ACK.
- * 5. Releases WakeLock and stops itself cleanly for maximum battery efficiency.
+ * 1. Guards against overlapping requests and acquires a short WakeLock (35s max).
+ * 2. Fast-path: if a fresh (<= 30s) accurate (<= 35m) fix is already cached, replies immediately
+ *    without powering on the GPS radio.
+ * 3. Otherwise requests GPS + Network location for up to 15s, with best-candidate / cached fallback.
+ * 4. Sends a single-segment SMS with Google Maps coordinates, accuracy, battery %, and fix age.
+ * 5. Releases WakeLock and stops itself cleanly after carrier ACK or timeout.
  */
 public class LocationReplyService extends Service {
 
@@ -56,6 +57,8 @@ public class LocationReplyService extends Service {
     private static final long LOCATION_TIMEOUT_MS = 15_000L;
     private static final long SMS_ACK_TIMEOUT_MS = 10_000L;
     private static final long WAKELOCK_TIMEOUT_MS = 35_000L;
+    private static final long FRESH_FIX_MAX_AGE_MS = 30_000L;
+    private static final long STALE_FIX_NOTE_MIN_AGE_MS = 60_000L;
     private static final float GOOD_ACCURACY_METERS = 35f;
 
     public static final String EXTRA_RECIPIENT = "extra_recipient";
@@ -64,6 +67,7 @@ public class LocationReplyService extends Service {
     private PowerManager.WakeLock wakeLock;
     private String recipientPhone;
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private boolean isHandlingRequest = false;
     private boolean isLocationResolved = false;
     private Location bestCandidateLocation;
     private String pendingSummary = "";
@@ -126,10 +130,10 @@ public class LocationReplyService extends Service {
 
             boolean isAccurateEnough = location.hasAccuracy() && location.getAccuracy() <= GOOD_ACCURACY_METERS;
             if (LocationManager.GPS_PROVIDER.equals(location.getProvider()) && isAccurateEnough) {
-                handleLocationObtained(location);
+                handleLocationObtained(location, false);
             } else if (isAccurateEnough
                 && (locationManager == null || !locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER))) {
-                handleLocationObtained(location);
+                handleLocationObtained(location, false);
             }
         }
 
@@ -150,7 +154,7 @@ public class LocationReplyService extends Service {
             if (!isLocationResolved) {
                 if (bestCandidateLocation != null) {
                     Log.d(TAG, "Timeout reached; using best candidate fix (" + bestCandidateLocation.getAccuracy() + "m).");
-                    handleLocationObtained(bestCandidateLocation);
+                    handleLocationObtained(bestCandidateLocation, false);
                 } else {
                     Log.w(TAG, "GPS timeout reached without fresh fix. Trying last known location.");
                     fallbackToLastKnownLocation();
@@ -167,7 +171,7 @@ public class LocationReplyService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        recipientPhone = intent != null ? intent.getStringExtra(EXTRA_RECIPIENT) : null;
+        String incomingRecipient = intent != null ? intent.getStringExtra(EXTRA_RECIPIENT) : null;
 
         Notification notification = createNotification("Locating phone & sending SMS response...");
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -180,12 +184,19 @@ public class LocationReplyService extends Service {
             startForeground(NOTIFICATION_ID, notification);
         }
 
-        if (recipientPhone == null || recipientPhone.trim().isEmpty()) {
+        if (incomingRecipient == null || incomingRecipient.trim().isEmpty()) {
             Log.e(TAG, "No recipient phone number provided. Stopping service.");
             cleanupAndStop();
             return START_NOT_STICKY;
         }
 
+        if (isHandlingRequest) {
+            Log.d(TAG, "Location request already in progress; ignoring overlapping trigger.");
+            return START_NOT_STICKY;
+        }
+
+        isHandlingRequest = true;
+        recipientPhone = incomingRecipient;
         acquireWakeLock();
         startLocationLookup();
         return START_NOT_STICKY;
@@ -223,6 +234,20 @@ public class LocationReplyService extends Service {
     }
 
     @SuppressLint("MissingPermission")
+    @Nullable
+    private Location getBestCachedLocation() {
+        if (locationManager == null) {
+            return null;
+        }
+        Location gpsLoc = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER);
+        Location netLoc = locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER);
+        if (gpsLoc != null && netLoc != null) {
+            return gpsLoc.getTime() >= netLoc.getTime() ? gpsLoc : netLoc;
+        }
+        return gpsLoc != null ? gpsLoc : netLoc;
+    }
+
+    @SuppressLint("MissingPermission")
     private void startLocationLookup() {
         handler.removeCallbacks(locationTimeoutRunnable);
         handler.removeCallbacks(smsAckTimeoutRunnable);
@@ -242,6 +267,18 @@ public class LocationReplyService extends Service {
         locationManager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
 
         try {
+            // Battery fast-path: reuse a fresh, accurate cached fix (<= 30s, <= 35m)
+            Location cached = getBestCachedLocation();
+            if (cached != null) {
+                long ageMs = System.currentTimeMillis() - cached.getTime();
+                if (ageMs >= 0 && ageMs <= FRESH_FIX_MAX_AGE_MS
+                    && cached.hasAccuracy() && cached.getAccuracy() <= GOOD_ACCURACY_METERS) {
+                    Log.d(TAG, "Using fresh cached fix (" + cached.getAccuracy() + "m, " + (ageMs / 1000) + "s old).");
+                    handleLocationObtained(cached, false);
+                    return;
+                }
+            }
+
             removeLocationUpdates();
             boolean requested = false;
 
@@ -291,24 +328,9 @@ public class LocationReplyService extends Service {
         }
 
         try {
-            Location gpsLoc = locationManager != null
-                ? locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-                : null;
-            Location netLoc = locationManager != null
-                ? locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-                : null;
-
-            Location bestLoc;
-            if (gpsLoc != null && netLoc != null) {
-                bestLoc = gpsLoc.getTime() > netLoc.getTime() ? gpsLoc : netLoc;
-            } else if (gpsLoc != null) {
-                bestLoc = gpsLoc;
-            } else {
-                bestLoc = netLoc;
-            }
-
+            Location bestLoc = getBestCachedLocation();
             if (bestLoc != null) {
-                handleLocationObtained(bestLoc);
+                handleLocationObtained(bestLoc, true);
             } else {
                 pendingSummary = "GPS unavailable";
                 sendSmsAndWaitAck(
@@ -349,7 +371,21 @@ public class LocationReplyService extends Service {
         return null;
     }
 
-    private void handleLocationObtained(Location location) {
+    @Nullable
+    private static String formatAgeIfStale(long fixTimeMs) {
+        long ageMs = System.currentTimeMillis() - fixTimeMs;
+        if (ageMs < STALE_FIX_NOTE_MIN_AGE_MS) {
+            return null;
+        }
+        long minutes = ageMs / 60_000L;
+        if (minutes < 60) {
+            return minutes + "m old";
+        }
+        long hours = minutes / 60;
+        return hours + "h old";
+    }
+
+    private void handleLocationObtained(Location location, boolean isCachedFallback) {
         if (isLocationResolved) {
             return;
         }
@@ -367,6 +403,12 @@ public class LocationReplyService extends Service {
         Integer battery = getBatteryPercentage();
         if (battery != null) {
             metaParts.add("Battery " + battery + "%");
+        }
+        if (isCachedFallback) {
+            String ageLabel = formatAgeIfStale(location.getTime());
+            if (ageLabel != null) {
+                metaParts.add(ageLabel);
+            }
         }
 
         String details = metaParts.isEmpty() ? "" : " (" + String.join(", ", metaParts) + ")";
@@ -493,6 +535,7 @@ public class LocationReplyService extends Service {
     }
 
     private void cleanupAndStop() {
+        isHandlingRequest = false;
         handler.removeCallbacks(locationTimeoutRunnable);
         handler.removeCallbacks(smsAckTimeoutRunnable);
         removeLocationUpdates();
@@ -529,6 +572,7 @@ public class LocationReplyService extends Service {
 
     @Override
     public void onDestroy() {
+        isHandlingRequest = false;
         handler.removeCallbacks(locationTimeoutRunnable);
         handler.removeCallbacks(smsAckTimeoutRunnable);
         removeLocationUpdates();

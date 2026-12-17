@@ -33,42 +33,38 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
-  final TextEditingController _phoneController = TextEditingController();
-  final TextEditingController _commandController = TextEditingController(
-    text: 'FIND',
-  );
-
-  bool _isLocatorEnabled = false;
-  String _statusMessage = 'Locator is disabled. Configure your settings below.';
-
-  // Permission & reliability statuses
-  Map<Permission, PermissionStatus> _permissionStatuses = {};
-  bool? _isIgnoringBatteryOptimizations;
-
-  // GPS state
-  bool _isFetchingLocation = false;
-  String? _lastLocation;
-
-  // SMS activity log (from native BroadcastReceiver / Service)
   static const _smsChannel = MethodChannel('com.example.phone_locator/sms');
-  String? _lastSmsSender;
-  String? _lastSmsTime;
-  String? _lastSmsStatus;
-
+  static final _nonDigitsRegex = RegExp(r'[^0-9]');
   static const List<Permission> _requiredPermissions = [
     Permission.sms,
     Permission.locationWhenInUse,
     Permission.notification,
   ];
 
+  final TextEditingController _phoneController = TextEditingController();
+  final TextEditingController _commandController = TextEditingController(
+    text: 'FIND',
+  );
+  final Future<SharedPreferences> _prefsFuture = SharedPreferences.getInstance();
+
+  bool _isLocatorEnabled = false;
+  String _statusMessage = 'Locator is disabled. Configure your settings below.';
+
+  Map<Permission, PermissionStatus> _permissionStatuses = {};
+  bool? _isIgnoringBatteryOptimizations;
+
+  bool _isFetchingLocation = false;
+  String? _lastLocation;
+
+  String? _lastSmsSender;
+  String? _lastSmsTime;
+  String? _lastSmsStatus;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _loadSettings();
-    _checkPermissions();
-    _checkBatteryOptimization();
-    _loadLastSmsEvent();
+    _refreshDashboard(includeSettings: true);
   }
 
   @override
@@ -82,27 +78,117 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      _checkPermissions();
-      _checkBatteryOptimization();
-      _loadLastSmsEvent();
+      _refreshDashboard(includeSettings: false);
     }
   }
 
-  Future<void> _loadSettings() async {
-    final prefs = await SharedPreferences.getInstance();
+  /// Batch startup/resume reads into a single setState to avoid redundant rebuilds.
+  Future<void> _refreshDashboard({required bool includeSettings}) async {
+    final settingsFuture = includeSettings
+        ? _prefsFuture
+        : Future<SharedPreferences?>.value(null);
+
+    final results = await Future.wait<Object?>([
+      settingsFuture,
+      _fetchPermissionStatuses(),
+      _fetchBatteryOptimization(),
+      _fetchLastSmsEvent(),
+    ]);
+
     if (!mounted) return;
+
+    final prefs = results[0] as SharedPreferences?;
+    final permissions = results[1] as Map<Permission, PermissionStatus>?;
+    final ignoringBattery = results[2] as bool?;
+    final smsEvent = results[3] as _SmsEventSnapshot?;
+
     setState(() {
-      _phoneController.text = prefs.getString('authorized_phone') ?? '';
-      _commandController.text = prefs.getString('secret_command') ?? 'FIND';
-      _isLocatorEnabled = prefs.getBool('locator_enabled') ?? false;
-      _updateStatusMessage();
+      if (prefs != null) {
+        _phoneController.text = prefs.getString('authorized_phone') ?? '';
+        _commandController.text = prefs.getString('secret_command') ?? 'FIND';
+        _isLocatorEnabled = prefs.getBool('locator_enabled') ?? false;
+        _updateStatusMessage();
+      }
+      if (permissions != null) {
+        _permissionStatuses = permissions;
+      }
+      if (ignoringBattery != null) {
+        _isIgnoringBatteryOptimizations = ignoringBattery;
+      }
+      if (smsEvent != null) {
+        _lastSmsSender = smsEvent.sender;
+        _lastSmsTime = smsEvent.formattedTime;
+        _lastSmsStatus = smsEvent.status;
+      }
+    });
+  }
+
+  Future<Map<Permission, PermissionStatus>?> _fetchPermissionStatuses() async {
+    try {
+      final results = await Future.wait([
+        for (final perm in _requiredPermissions) perm.status,
+      ]);
+      final statuses = <Permission, PermissionStatus>{};
+      for (int i = 0; i < _requiredPermissions.length; i++) {
+        statuses[_requiredPermissions[i]] = results[i];
+      }
+      statuses[Permission.locationAlways] =
+          statuses[Permission.locationWhenInUse]?.isGranted == true
+              ? await Permission.locationAlways.status
+              : PermissionStatus.denied;
+      return statuses;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<bool?> _fetchBatteryOptimization() async {
+    try {
+      return await _smsChannel.invokeMethod<bool>(
+        'isIgnoringBatteryOptimizations',
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<_SmsEventSnapshot?> _fetchLastSmsEvent() async {
+    try {
+      final result = await _smsChannel.invokeMethod('getLastSmsEvent');
+      if (result == null) return null;
+      final map = Map<String, dynamic>.from(result);
+      final timeMs = map['time'] as int;
+      final dt = DateTime.fromMillisecondsSinceEpoch(timeMs);
+      final formatted =
+          '${dt.year}-${dt.month.toString().padLeft(2, '0')}-'
+          '${dt.day.toString().padLeft(2, '0')} '
+          '${dt.hour.toString().padLeft(2, '0')}:'
+          '${dt.minute.toString().padLeft(2, '0')}:'
+          '${dt.second.toString().padLeft(2, '0')}';
+      return _SmsEventSnapshot(
+        sender: map['sender'] as String?,
+        formattedTime: formatted,
+        status: map['status'] as String?,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _loadLastSmsEvent() async {
+    final smsEvent = await _fetchLastSmsEvent();
+    if (smsEvent == null || !mounted) return;
+    setState(() {
+      _lastSmsSender = smsEvent.sender;
+      _lastSmsTime = smsEvent.formattedTime;
+      _lastSmsStatus = smsEvent.status;
     });
   }
 
   Future<void> _saveSettings() async {
     final phone = _phoneController.text.trim();
     final command = _commandController.text.trim();
-    final digitsOnly = phone.replaceAll(RegExp(r'[^0-9]'), '');
+    final digitsOnly = phone.replaceAll(_nonDigitsRegex, '');
 
     if (digitsOnly.length < 7) {
       _showSnackBar(
@@ -116,14 +202,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       return;
     }
 
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('authorized_phone', phone);
-    await prefs.setString('secret_command', command);
+    final prefs = await _prefsFuture;
+    await Future.wait([
+      prefs.setString('authorized_phone', phone),
+      prefs.setString('secret_command', command),
+    ]);
 
     if (!mounted) return;
-    setState(() {
-      _updateStatusMessage();
-    });
+    setState(_updateStatusMessage);
 
     if (command.toUpperCase() == 'FIND') {
       _showSnackBar(
@@ -138,8 +224,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (value) {
       final phone = _phoneController.text.trim();
       final command = _commandController.text.trim();
-      if (phone.replaceAll(RegExp(r'[^0-9]'), '').length < 7 ||
-          command.isEmpty) {
+      if (phone.replaceAll(_nonDigitsRegex, '').length < 7 || command.isEmpty) {
         _showSnackBar(
           'Save a valid iPhone number and secret command before enabling.',
         );
@@ -153,7 +238,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       }
     }
 
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _prefsFuture;
     await prefs.setBool('locator_enabled', value);
     if (!mounted) return;
     setState(() {
@@ -181,28 +266,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     );
   }
 
-  Future<void> _checkPermissions() async {
-    try {
-      final statuses = <Permission, PermissionStatus>{};
-      for (final perm in _requiredPermissions) {
-        statuses[perm] = await perm.status;
-      }
-      if (statuses[Permission.locationWhenInUse]?.isGranted == true) {
-        statuses[Permission.locationAlways] =
-            await Permission.locationAlways.status;
-      } else {
-        statuses[Permission.locationAlways] = PermissionStatus.denied;
-      }
-
-      if (!mounted) return;
-      setState(() {
-        _permissionStatuses = statuses;
-      });
-    } catch (_) {
-      // Platform plugin unavailable (e.g. widget tests)
-    }
-  }
-
   Future<void> _requestPermissions() async {
     await [
       Permission.sms,
@@ -225,22 +288,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       }
     }
 
-    await _checkPermissions();
-  }
-
-  // ─── Battery Optimization Methods (Milestone 9) ───
-
-  Future<void> _checkBatteryOptimization() async {
-    try {
-      final ignored = await _smsChannel.invokeMethod<bool>(
-        'isIgnoringBatteryOptimizations',
-      );
-      if (!mounted) return;
+    final statuses = await _fetchPermissionStatuses();
+    if (statuses != null && mounted) {
       setState(() {
-        _isIgnoringBatteryOptimizations = ignored;
+        _permissionStatuses = statuses;
       });
-    } catch (_) {
-      // Channel unavailable (e.g. widget tests)
     }
   }
 
@@ -252,8 +304,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
-  // ─── GPS Methods ───
-
   Future<void> _testGps() async {
     setState(() {
       _isFetchingLocation = true;
@@ -263,6 +313,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     try {
       final serviceEnabled = await Geolocator.isLocationServiceEnabled();
       if (!serviceEnabled) {
+        if (!mounted) return;
         setState(() {
           _lastLocation =
               '❌ Location services are disabled. Please enable GPS in your phone settings.';
@@ -278,6 +329,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         ),
       );
 
+      if (!mounted) return;
       final lat = position.latitude.toStringAsFixed(6);
       final lon = position.longitude.toStringAsFixed(6);
       final mapsUrl = 'https://maps.google.com/?q=$lat,$lon';
@@ -287,35 +339,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         _isFetchingLocation = false;
       });
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _lastLocation = '❌ Error: $e';
         _isFetchingLocation = false;
       });
-    }
-  }
-
-  // ─── SMS Activity Methods ───
-
-  Future<void> _loadLastSmsEvent() async {
-    try {
-      final result = await _smsChannel.invokeMethod('getLastSmsEvent');
-      if (result != null && mounted) {
-        final map = Map<String, dynamic>.from(result);
-        final timeMs = map['time'] as int;
-        final dateTime = DateTime.fromMillisecondsSinceEpoch(timeMs);
-        setState(() {
-          _lastSmsSender = map['sender'] as String?;
-          _lastSmsTime =
-              '${dateTime.year}-${dateTime.month.toString().padLeft(2, '0')}-'
-              '${dateTime.day.toString().padLeft(2, '0')} '
-              '${dateTime.hour.toString().padLeft(2, '0')}:'
-              '${dateTime.minute.toString().padLeft(2, '0')}:'
-              '${dateTime.second.toString().padLeft(2, '0')}';
-          _lastSmsStatus = map['status'] as String?;
-        });
-      }
-    } catch (_) {
-      // Channel not available yet
     }
   }
 
@@ -358,7 +386,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // 1. Locator On/Off Card
             Card(
               color: _isLocatorEnabled
                   ? Colors.green.shade50
@@ -382,282 +409,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               ),
             ),
             const SizedBox(height: 16),
-
-            // 2. Permissions & Reliability Card
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(
-                      children: [
-                        Icon(
-                          _allPermissionsGranted
-                              ? Icons.verified_user
-                              : Icons.shield_outlined,
-                          color: _allPermissionsGranted
-                              ? Colors.green
-                              : Colors.orange,
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          'Permissions & Reliability',
-                          style: Theme.of(context).textTheme.titleMedium,
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    ...[
-                      Permission.sms,
-                      Permission.locationWhenInUse,
-                      Permission.locationAlways,
-                      Permission.notification,
-                    ].map((perm) {
-                      final status = _permissionStatuses[perm];
-                      final (icon, color) = _statusIcon(status);
-                      return Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 4),
-                        child: Row(
-                          children: [
-                            Icon(icon, color: color, size: 20),
-                            const SizedBox(width: 8),
-                            Expanded(child: Text(_permissionLabel(perm))),
-                            Text(
-                              status?.isGranted == true
-                                  ? 'Granted'
-                                  : status?.isPermanentlyDenied == true
-                                  ? 'Blocked'
-                                  : 'Not granted',
-                              style: TextStyle(
-                                color: color,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          ],
-                        ),
-                      );
-                    }),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 4),
-                      child: Row(
-                        children: [
-                          Icon(
-                            batteryUnrestricted
-                                ? Icons.battery_charging_full
-                                : Icons.battery_alert,
-                            color: batteryUnrestricted
-                                ? Colors.green
-                                : Colors.orange,
-                            size: 20,
-                          ),
-                          const SizedBox(width: 8),
-                          const Expanded(child: Text('Battery (Unrestricted)')),
-                          Text(
-                            _isIgnoringBatteryOptimizations == null
-                                ? 'Checking...'
-                                : batteryUnrestricted
-                                ? 'Unrestricted'
-                                : 'Restricted',
-                            style: TextStyle(
-                              color: batteryUnrestricted
-                                  ? Colors.green
-                                  : Colors.orange,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    if (!_allPermissionsGranted)
-                      FilledButton.icon(
-                        onPressed: _requestPermissions,
-                        icon: const Icon(Icons.security),
-                        label: const Text('Grant All Permissions'),
-                      ),
-                    if (!batteryUnrestricted) ...[
-                      const SizedBox(height: 8),
-                      OutlinedButton.icon(
-                        onPressed: _requestDisableBatteryOptimization,
-                        icon: const Icon(Icons.battery_saver),
-                        label: const Text('Allow Unrestricted Battery'),
-                      ),
-                    ],
-                    if (_allPermissionsGranted && batteryUnrestricted)
-                      const Text(
-                        '✅ Ready for reliable background operation!',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          color: Colors.green,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-            ),
+            _buildPermissionsCard(context, batteryUnrestricted),
             const SizedBox(height: 16),
-
-            // 3. GPS Test Card
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(
-                      children: [
-                        const Icon(Icons.satellite_alt, color: Colors.blue),
-                        const SizedBox(width: 8),
-                        Text(
-                          'GPS Test',
-                          style: Theme.of(context).textTheme.titleMedium,
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    FilledButton.icon(
-                      onPressed: _isFetchingLocation ? null : _testGps,
-                      icon: _isFetchingLocation
-                          ? const SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: Colors.white,
-                              ),
-                            )
-                          : const Icon(Icons.my_location),
-                      label: Text(
-                        _isFetchingLocation
-                            ? 'Fetching GPS...'
-                            : 'Test GPS Location',
-                      ),
-                    ),
-                    if (_lastLocation != null) ...[
-                      const SizedBox(height: 12),
-                      Container(
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          color: Colors.grey.shade100,
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: SelectableText(
-                          _lastLocation!,
-                          style: const TextStyle(fontFamily: 'monospace'),
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ),
+            _buildGpsCard(context),
             const SizedBox(height: 16),
-
-            // 4. SMS Activity Log Card
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(
-                      children: [
-                        const Icon(Icons.sms, color: Colors.deepPurple),
-                        const SizedBox(width: 8),
-                        Text(
-                          'SMS Activity',
-                          style: Theme.of(context).textTheme.titleMedium,
-                        ),
-                        const Spacer(),
-                        IconButton(
-                          icon: const Icon(Icons.refresh, size: 20),
-                          onPressed: _loadLastSmsEvent,
-                          tooltip: 'Refresh',
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    if (_lastSmsSender == null)
-                      const Text(
-                        'No SMS requests received yet.\n'
-                        'Send your secret command from your iPhone to test!',
-                        style: TextStyle(color: Colors.grey),
-                      )
-                    else
-                      Container(
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          color: Colors.deepPurple.shade50,
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text('📱 From: $_lastSmsSender'),
-                            Text('🕐 Time: $_lastSmsTime'),
-                            const SizedBox(height: 4),
-                            Text(
-                              '📋 $_lastSmsStatus',
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-            ),
+            _buildSmsActivityCard(context),
             const SizedBox(height: 16),
-
-            // 5. Security Settings Card
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Text(
-                      'Security Settings',
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                    const SizedBox(height: 12),
-                    TextField(
-                      controller: _phoneController,
-                      keyboardType: TextInputType.phone,
-                      decoration: const InputDecoration(
-                        labelText: 'Authorized iPhone Number',
-                        hintText: 'e.g. +9779800000000',
-                        prefixIcon: Icon(Icons.phone),
-                        border: OutlineInputBorder(),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    TextField(
-                      controller: _commandController,
-                      decoration: const InputDecoration(
-                        labelText: 'Secret SMS Command',
-                        hintText: 'e.g. FIND 4829',
-                        prefixIcon: Icon(Icons.lock),
-                        border: OutlineInputBorder(),
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    FilledButton.icon(
-                      onPressed: _saveSettings,
-                      icon: const Icon(Icons.save),
-                      label: const Text('Save Settings'),
-                    ),
-                  ],
-                ),
-              ),
-            ),
+            _buildSecurityCard(context),
             const SizedBox(height: 16),
-
-            // 6. Status Card
             Card(
               child: Padding(
                 padding: const EdgeInsets.all(16),
@@ -680,4 +439,283 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       ),
     );
   }
+
+  Widget _buildPermissionsCard(
+    BuildContext context,
+    bool batteryUnrestricted,
+  ) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  _allPermissionsGranted
+                      ? Icons.verified_user
+                      : Icons.shield_outlined,
+                  color: _allPermissionsGranted ? Colors.green : Colors.orange,
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  'Permissions & Reliability',
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            ...[
+              Permission.sms,
+              Permission.locationWhenInUse,
+              Permission.locationAlways,
+              Permission.notification,
+            ].map((perm) {
+              final status = _permissionStatuses[perm];
+              final (icon, color) = _statusIcon(status);
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Row(
+                  children: [
+                    Icon(icon, color: color, size: 20),
+                    const SizedBox(width: 8),
+                    Expanded(child: Text(_permissionLabel(perm))),
+                    Text(
+                      status?.isGranted == true
+                          ? 'Granted'
+                          : status?.isPermanentlyDenied == true
+                          ? 'Blocked'
+                          : 'Not granted',
+                      style: TextStyle(
+                        color: color,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            }),
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: Row(
+                children: [
+                  Icon(
+                    batteryUnrestricted
+                        ? Icons.battery_charging_full
+                        : Icons.battery_alert,
+                    color: batteryUnrestricted ? Colors.green : Colors.orange,
+                    size: 20,
+                  ),
+                  const SizedBox(width: 8),
+                  const Expanded(child: Text('Battery (Unrestricted)')),
+                  Text(
+                    _isIgnoringBatteryOptimizations == null
+                        ? 'Checking...'
+                        : batteryUnrestricted
+                        ? 'Unrestricted'
+                        : 'Restricted',
+                    style: TextStyle(
+                      color: batteryUnrestricted ? Colors.green : Colors.orange,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+            if (!_allPermissionsGranted)
+              FilledButton.icon(
+                onPressed: _requestPermissions,
+                icon: const Icon(Icons.security),
+                label: const Text('Grant All Permissions'),
+              ),
+            if (!batteryUnrestricted) ...[
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                onPressed: _requestDisableBatteryOptimization,
+                icon: const Icon(Icons.battery_saver),
+                label: const Text('Allow Unrestricted Battery'),
+              ),
+            ],
+            if (_allPermissionsGranted && batteryUnrestricted)
+              const Text(
+                '✅ Ready for reliable background operation!',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: Colors.green,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildGpsCard(BuildContext context) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.satellite_alt, color: Colors.blue),
+                const SizedBox(width: 8),
+                Text(
+                  'GPS Test',
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            FilledButton.icon(
+              onPressed: _isFetchingLocation ? null : _testGps,
+              icon: _isFetchingLocation
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ),
+                    )
+                  : const Icon(Icons.my_location),
+              label: Text(
+                _isFetchingLocation ? 'Fetching GPS...' : 'Test GPS Location',
+              ),
+            ),
+            if (_lastLocation != null) ...[
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.grey.shade100,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: SelectableText(
+                  _lastLocation!,
+                  style: const TextStyle(fontFamily: 'monospace'),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSmsActivityCard(BuildContext context) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.sms, color: Colors.deepPurple),
+                const SizedBox(width: 8),
+                Text(
+                  'SMS Activity',
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+                const Spacer(),
+                IconButton(
+                  icon: const Icon(Icons.refresh, size: 20),
+                  onPressed: _loadLastSmsEvent,
+                  tooltip: 'Refresh',
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            if (_lastSmsSender == null)
+              const Text(
+                'No SMS requests received yet.\n'
+                'Send your secret command from your iPhone to test!',
+                style: TextStyle(color: Colors.grey),
+              )
+            else
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.deepPurple.shade50,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('📱 From: $_lastSmsSender'),
+                    Text('🕐 Time: $_lastSmsTime'),
+                    const SizedBox(height: 4),
+                    Text(
+                      '📋 $_lastSmsStatus',
+                      style: const TextStyle(fontWeight: FontWeight.w500),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSecurityCard(BuildContext context) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              'Security Settings',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _phoneController,
+              keyboardType: TextInputType.phone,
+              decoration: const InputDecoration(
+                labelText: 'Authorized iPhone Number',
+                hintText: 'e.g. +9779800000000',
+                prefixIcon: Icon(Icons.phone),
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _commandController,
+              decoration: const InputDecoration(
+                labelText: 'Secret SMS Command',
+                hintText: 'e.g. FIND 4829',
+                prefixIcon: Icon(Icons.lock),
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 16),
+            FilledButton.icon(
+              onPressed: _saveSettings,
+              icon: const Icon(Icons.save),
+              label: const Text('Save Settings'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SmsEventSnapshot {
+  const _SmsEventSnapshot({
+    required this.sender,
+    required this.formattedTime,
+    required this.status,
+  });
+
+  final String? sender;
+  final String formattedTime;
+  final String? status;
 }

@@ -12,13 +12,11 @@ import android.util.Log;
 /**
  * SmsReceiver — Listens for incoming SMS at the Android OS level.
  *
- * Runs even when the Flutter app is closed or the phone is locked.
- * When an SMS arrives:
- * 1. Verifies that the locator is enabled.
- * 2. Checks if sender matches the authorized phone number (>= 7 digits).
- * 3. Checks if the message content matches the secret command.
- * 4. Enforces a 15-second cooldown to avoid duplicate replies.
- * 5. Starts LocationReplyService (foreground service) to acquire GPS & reply.
+ * Optimized for low overhead on the broadcast thread:
+ * 1. Returns immediately if locator is disabled or unconfigured before parsing SMS bodies.
+ * 2. Matches sender digits without compiling regex patterns.
+ * 3. Verifies secret command and 15-second anti-spam cooldown.
+ * 4. Starts LocationReplyService (foreground service) to acquire GPS & reply.
  */
 public class SmsReceiver extends BroadcastReceiver {
 
@@ -33,6 +31,22 @@ public class SmsReceiver extends BroadcastReceiver {
             return;
         }
 
+        // Fast early-exit before extracting/joining SMS PDUs
+        SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        if (!prefs.getBoolean("flutter.locator_enabled", false)) {
+            return;
+        }
+
+        String authorizedPhone = prefs.getString("flutter.authorized_phone", "");
+        String secretCommand = prefs.getString("flutter.secret_command", "FIND");
+        authorizedPhone = authorizedPhone != null ? authorizedPhone.trim() : "";
+        secretCommand = secretCommand != null ? secretCommand.trim() : "FIND";
+
+        if (authorizedPhone.isEmpty() || secretCommand.isEmpty()) {
+            Log.d(TAG, "Settings incomplete. Ignoring SMS.");
+            return;
+        }
+
         SmsMessage[] messages = Telephony.Sms.Intents.getMessagesFromIntent(intent);
         if (messages == null || messages.length == 0) {
             return;
@@ -40,6 +54,11 @@ public class SmsReceiver extends BroadcastReceiver {
 
         String sender = messages[0].getDisplayOriginatingAddress();
         if (sender == null || sender.isEmpty()) {
+            return;
+        }
+
+        // Check sender before concatenating multi-part SMS text
+        if (!isPhoneMatch(sender, authorizedPhone)) {
             return;
         }
 
@@ -51,35 +70,11 @@ public class SmsReceiver extends BroadcastReceiver {
         }
         String body = bodyBuilder.toString().trim();
 
-        Log.d(TAG, "SMS received from: " + sender);
-
-        SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        String authorizedPhone = prefs.getString("flutter.authorized_phone", "");
-        String secretCommand = prefs.getString("flutter.secret_command", "FIND");
-        boolean locatorEnabled = prefs.getBoolean("flutter.locator_enabled", false);
-
-        authorizedPhone = authorizedPhone != null ? authorizedPhone.trim() : "";
-        secretCommand = secretCommand != null ? secretCommand.trim() : "FIND";
-
-        // Check 1: Is locator enabled and configured?
-        if (!locatorEnabled || authorizedPhone.isEmpty() || secretCommand.isEmpty()) {
-            Log.d(TAG, "Locator disabled or settings incomplete. Ignoring SMS.");
-            return;
-        }
-
-        // Check 2: Sender verification
-        if (!isPhoneMatch(sender, authorizedPhone)) {
-            Log.d(TAG, "Sender " + sender + " not authorized. Ignoring.");
-            return;
-        }
-
-        // Check 3: Command verification
         if (!body.equalsIgnoreCase(secretCommand)) {
             Log.d(TAG, "Message does not match secret command. Ignoring.");
             return;
         }
 
-        // Check 4: Cooldown to prevent duplicate carrier deliveries / spam
         long now = System.currentTimeMillis();
         long lastTrigger = prefs.getLong("flutter.last_reply_trigger_time", 0L);
         if (now - lastTrigger < COOLDOWN_MS) {
@@ -106,18 +101,31 @@ public class SmsReceiver extends BroadcastReceiver {
         }
     }
 
+    private static String extractDigits(String input) {
+        StringBuilder digits = new StringBuilder(input.length());
+        for (int i = 0; i < input.length(); i++) {
+            char c = input.charAt(i);
+            if (c >= '0' && c <= '9') {
+                digits.append(c);
+            }
+        }
+        return digits.toString();
+    }
+
     private boolean isPhoneMatch(String incoming, String authorized) {
-        String incomingDigits = incoming.replaceAll("[^0-9]", "");
-        String authorizedDigits = authorized.replaceAll("[^0-9]", "");
+        String incomingDigits = extractDigits(incoming);
+        String authorizedDigits = extractDigits(authorized);
 
         if (incomingDigits.length() < MIN_PHONE_DIGITS || authorizedDigits.length() < MIN_PHONE_DIGITS) {
             return false;
         }
 
         int compareLen = Math.min(10, Math.min(incomingDigits.length(), authorizedDigits.length()));
-        String incomingSuffix = incomingDigits.substring(incomingDigits.length() - compareLen);
-        String authorizedSuffix = authorizedDigits.substring(authorizedDigits.length() - compareLen);
-
-        return incomingSuffix.equals(authorizedSuffix);
+        return incomingDigits.regionMatches(
+            incomingDigits.length() - compareLen,
+            authorizedDigits,
+            authorizedDigits.length() - compareLen,
+            compareLen
+        );
     }
 }
